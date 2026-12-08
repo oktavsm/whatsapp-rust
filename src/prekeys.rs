@@ -13,7 +13,8 @@ use log;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::iq::prekeys::{
-    DigestKeyBundleSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec, PreKeyUploadSpec,
+    DigestKeyBundleSpec, IdentityKeysSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec,
+    PreKeyUploadSpec,
 };
 use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle, PublicKey};
 use wacore::libsignal::store::record_helpers::encode_pre_key_record_to;
@@ -126,12 +127,21 @@ impl AdvBootstrapRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum AdvPrimaryBundleError {
+    #[error("primary identity unavailable for ADV verification")]
+    Missing,
+}
+
 #[derive(Debug)]
 struct SharedAdvBootstrapError(Arc<anyhow::Error>);
 
-/// Keep trust conflicts downcastable for per-contact group rejection; share other error sources.
+/// Keep trust conflicts and per-contact refusals downcastable for group rejection; share other error sources.
 fn shared_adv_bootstrap_error(error: Arc<anyhow::Error>) -> anyhow::Error {
     use crate::usync::DeviceListIdentityConflict;
+    if error.downcast_ref::<AdvPrimaryBundleError>().is_some() {
+        return AdvPrimaryBundleError::Missing.into();
+    }
     match error.downcast_ref::<DeviceListIdentityConflict>() {
         Some(DeviceListIdentityConflict::Alias) => DeviceListIdentityConflict::Alias.into(),
         Some(DeviceListIdentityConflict::Primary) => DeviceListIdentityConflict::Primary.into(),
@@ -329,6 +339,38 @@ impl Client {
         let primary = wacore::types::jid::adv_account_jid(jid);
         self.query_adv_account_identity(&primary, Some(PreKeyFetchReason::Identity))
             .await
+    }
+
+    /// Cold bootstrap asks for the identity alone, as WhatsApp Web does before
+    /// trusting an unknown contact's signed device list. Since 2026-12-07 the
+    /// server answers the old single-primary pre-key fetch for this with 400.
+    async fn query_account_identity_key(&self, primary: &Jid) -> anyhow::Result<[u8; 32]> {
+        let entries = match self
+            .execute(IdentityKeysSpec::new(vec![primary.clone()]))
+            .await
+        {
+            Ok(entries) => entries,
+            // The IQ names this one contact, so a whole-IQ refusal is a verdict on
+            // it: since 2026-12-07 the server answers some contacts with 400.
+            // A server-directed backoff is throttling, not a verdict.
+            Err(crate::request::IqError::ServerError {
+                code: 400 | 403 | 404 | 406,
+                backoff: None,
+                ..
+            }) => return Err(AdvPrimaryBundleError::Missing.into()),
+            Err(error) => return Err(error.into()),
+        };
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+            .ok_or(AdvPrimaryBundleError::Missing)?;
+        match entry.identity {
+            Ok(identity) => Ok(identity),
+            // Group refresh leaves a refused contact out of the fanout; a
+            // throttled or faulted lookup must fail the send instead.
+            Err(error) if error.is_refusal() => Err(AdvPrimaryBundleError::Missing.into()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Fetch and authenticate a primary without installing it. Cold bootstrap
@@ -563,7 +605,7 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let key = self.query_adv_account_identity(primary, None).await?;
+        let key = self.query_account_identity_key(primary).await?;
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;
@@ -1490,7 +1532,7 @@ mod tests {
             assert_eq!(
                 request
                     .get()
-                    .get_optional_child("key")
+                    .get_optional_child("identity")
                     .unwrap()
                     .get_optional_child("user")
                     .unwrap()
@@ -1519,9 +1561,19 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
-            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-                .unwrap()
-                .into_node();
+            let user = if valid {
+                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+                    .unwrap()
+                    .into_node()
+            } else {
+                NodeBuilder::new("user")
+                    .attr("jid", &primary)
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "404")
+                        .attr("text", "item-not-found")
+                        .build()])
+                    .build()
+            };
             let response = NodeBuilder::new("iq")
                 .attr("id", id.as_str())
                 .attr("type", "result")

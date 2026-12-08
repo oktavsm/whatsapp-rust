@@ -2456,7 +2456,8 @@ impl Client {
                     Ok(identity) => PreparedAccountIdentity::Trusted(identity),
                     Err(error)
                         if mode == DeviceListApplyMode::GroupRefresh
-                            && error.is::<DeviceListIdentityConflict>() =>
+                            && (error.is::<DeviceListIdentityConflict>()
+                                || error.is::<crate::prekeys::AdvPrimaryBundleError>()) =>
                     {
                         PreparedAccountIdentity::Rejected
                     }
